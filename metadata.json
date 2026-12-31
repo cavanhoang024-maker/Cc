@@ -1,0 +1,6 @@
+{
+  "name": "VMOS Vault",
+  "description": "Locked browser for VMOS Cloud new-user-benefits with isolated multi-profile tabs and built-in mail.tm temp mail inbox.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
