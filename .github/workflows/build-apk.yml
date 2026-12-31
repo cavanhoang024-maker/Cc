@@ -26,59 +26,128 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          mkdir -p "$SDK_ROOT"
+          if ! mkdir -p "$SDK_ROOT" 2>/dev/null || [ ! -w "$SDK_ROOT" ]; then
+            echo "Default SDK root '$SDK_ROOT' is not writable — switching to $HOME/android-sdk"
+            SDK_ROOT="$HOME/android-sdk"
+            mkdir -p "$SDK_ROOT"
+          fi
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "Using Android SDK root: $SDK_ROOT"
 
-          SDKMANAGER=""
-          if command -v sdkmanager >/dev/null 2>&1; then
-            SDKMANAGER="$(command -v sdkmanager)"
-          else
-            FOUND="$(find "$SDK_ROOT/cmdline-tools" -maxdepth 3 -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1 || true)"
-            if [ -n "$FOUND" ]; then
-              SDKMANAGER="$FOUND"
+          find_sdkmanager() {
+            local candidate=""
+            if [ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
+              candidate="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+            elif [ -d "$SDK_ROOT/cmdline-tools" ]; then
+              candidate="$(find "$SDK_ROOT/cmdline-tools" -maxdepth 3 -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1 || true)"
             fi
-          fi
+            if [ -z "$candidate" ] && command -v sdkmanager >/dev/null 2>&1; then
+              candidate="$(command -v sdkmanager)"
+            fi
+            printf '%s' "$candidate"
+          }
 
-          if [ -z "$SDKMANAGER" ]; then
-            echo "sdkmanager not found on runner — downloading Android command-line tools..."
-            CMDLINE_URL="$(curl -fsSL https://developer.android.com/studio | grep -oE 'https://dl\.google\.com/android/repository/commandlinetools-linux-[0-9]+_latest\.zip' | head -n 1 || true)"
-            if [ -z "$CMDLINE_URL" ]; then
-              CMDLINE_URL="https://dl.google.com/android/repository/commandlinetools-linux-13114758_latest.zip"
+          install_fresh_cmdline_tools() {
+            echo "Downloading latest Android command-line tools..."
+            local url
+            url="$(curl -fsSL https://developer.android.com/studio | grep -oE 'https://dl\.google\.com/android/repository/commandlinetools-linux-[0-9]+_latest\.zip' | head -n 1 || true)"
+            if [ -z "$url" ]; then
+              url="https://dl.google.com/android/repository/commandlinetools-linux-13114758_latest.zip"
             fi
-            echo "Downloading $CMDLINE_URL"
-            TMP_ZIP="/tmp/cmdline-tools.zip"
-            TMP_DIR="/tmp/cmdline-tools-extract"
-            rm -rf "$TMP_ZIP" "$TMP_DIR"
-            curl -fSL "$CMDLINE_URL" -o "$TMP_ZIP"
-            unzip -q "$TMP_ZIP" -d "$TMP_DIR"
+            echo "Fetching: $url"
+            local tmp_zip="/tmp/cmdline-tools.zip"
+            local tmp_dir="/tmp/cmdline-tools-extract"
+            rm -rf "$tmp_zip" "$tmp_dir"
+            curl -fSL "$url" -o "$tmp_zip"
+            unzip -q "$tmp_zip" -d "$tmp_dir"
             rm -rf "$SDK_ROOT/cmdline-tools/latest"
             mkdir -p "$SDK_ROOT/cmdline-tools/latest"
-            mv "$TMP_DIR/cmdline-tools/"* "$SDK_ROOT/cmdline-tools/latest/"
-            rm -rf "$TMP_ZIP" "$TMP_DIR"
+            mv "$tmp_dir/cmdline-tools/"* "$SDK_ROOT/cmdline-tools/latest/"
+            rm -rf "$tmp_zip" "$tmp_dir"
             SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          }
+
+          SDKMANAGER="$(find_sdkmanager)"
+          if [ -z "$SDKMANAGER" ]; then
+            install_fresh_cmdline_tools
           fi
 
-          chmod +x "$SDKMANAGER"
+          [ -x "$SDKMANAGER" ] || chmod +x "$SDKMANAGER" || true
           echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
           echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
 
-          echo "Accepting Android SDK licenses..."
-          set +o pipefail
-          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null 2>&1 || true
-          set -o pipefail
+          echo "Using sdkmanager: $SDKMANAGER"
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --version || {
+            echo "Existing sdkmanager failed to run — refreshing cmdline-tools..."
+            install_fresh_cmdline_tools
+            [ -x "$SDKMANAGER" ] || chmod +x "$SDKMANAGER" || true
+            "$SDKMANAGER" --sdk_root="$SDK_ROOT" --version
+          }
 
-          echo "Installing platform-tools, platforms;android-37.0, and build-tools;37.0.0..."
-          if ! "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platform-tools" "platforms;android-37.0" "build-tools;37.0.0"; then
-            echo "Retrying SDK install with preview/beta channel enabled..."
-            "$SDKMANAGER" --sdk_root="$SDK_ROOT" --channel=1 "platform-tools" "platforms;android-37.0" "build-tools;37.0.0" || {
-              echo "Available android-37 / build-tools;37 packages:"
-              "$SDKMANAGER" --sdk_root="$SDK_ROOT" --list --channel=1 | grep -E "platforms;android-37|build-tools;37" || true
-              exit 1
-            }
+          accept_licenses() {
+            set +o pipefail
+            yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+            set -o pipefail
+          }
+
+          install_packages() {
+            local channel_flag="$1"
+            shift
+            if [ -n "$channel_flag" ]; then
+              "$SDKMANAGER" --sdk_root="$SDK_ROOT" "$channel_flag" "$@"
+            else
+              "$SDKMANAGER" --sdk_root="$SDK_ROOT" "$@"
+            fi
+          }
+
+          MISSING=()
+          [ -d "$SDK_ROOT/platform-tools" ] || MISSING+=("platform-tools")
+          [ -d "$SDK_ROOT/platforms/android-37.0" ] || MISSING+=("platforms;android-37.0")
+          [ -d "$SDK_ROOT/build-tools/37.0.0" ] || MISSING+=("build-tools;37.0.0")
+
+          if [ "${#MISSING[@]}" -eq 0 ]; then
+            echo "All required Android SDK packages are already present."
+            exit 0
           fi
+
+          echo "Installing missing packages: ${MISSING[*]}"
+          accept_licenses
+
+          INSTALLED=false
+          for ch in "" "--channel=1" "--channel=2" "--channel=3"; do
+            echo "Trying install (${ch:-stable channel})..."
+            if install_packages "$ch" "${MISSING[@]}"; then
+              INSTALLED=true
+              break
+            fi
+          done
+
+          if [ "$INSTALLED" != "true" ]; then
+            echo "Retrying after installing fresh cmdline-tools..."
+            install_fresh_cmdline_tools
+            [ -x "$SDKMANAGER" ] || chmod +x "$SDKMANAGER" || true
+            accept_licenses
+            for ch in "" "--channel=1" "--channel=2" "--channel=3"; do
+              echo "Trying install after refresh (${ch:-stable channel})..."
+              if install_packages "$ch" "${MISSING[@]}"; then
+                INSTALLED=true
+                break
+              fi
+            done
+          fi
+
+          if [ "$INSTALLED" != "true" ]; then
+            echo "::error::Could not install required packages (${MISSING[*]})."
+            echo "Listing available android-37 / build-tools;37 packages:"
+            "$SDKMANAGER" --sdk_root="$SDK_ROOT" --list --channel=3 | grep -E "platforms;android-37|build-tools;37" || true
+            exit 1
+          fi
+
+          echo "Android SDK setup completed successfully."
+
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
