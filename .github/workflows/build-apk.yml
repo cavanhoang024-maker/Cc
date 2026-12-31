@@ -22,13 +22,63 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android SDK 37.0 & Build-Tools 37.0.0
+      - name: Set up Android SDK & Build-Tools 37.0.0
+        shell: bash
         run: |
-          yes | sdkmanager --licenses > /dev/null 2>&1 || true
-          sdkmanager "platform-tools" "platforms;android-37.0" "build-tools;37.0.0"
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          mkdir -p "$SDK_ROOT"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "Using Android SDK root: $SDK_ROOT"
+
+          SDKMANAGER=""
+          if command -v sdkmanager >/dev/null 2>&1; then
+            SDKMANAGER="$(command -v sdkmanager)"
+          else
+            FOUND="$(find "$SDK_ROOT/cmdline-tools" -maxdepth 3 -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1 || true)"
+            if [ -n "$FOUND" ]; then
+              SDKMANAGER="$FOUND"
+            fi
+          fi
+
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager not found on runner — downloading Android command-line tools..."
+            CMDLINE_URL="$(curl -fsSL https://developer.android.com/studio | grep -oE 'https://dl\.google\.com/android/repository/commandlinetools-linux-[0-9]+_latest\.zip' | head -n 1 || true)"
+            if [ -z "$CMDLINE_URL" ]; then
+              CMDLINE_URL="https://dl.google.com/android/repository/commandlinetools-linux-13114758_latest.zip"
+            fi
+            echo "Downloading $CMDLINE_URL"
+            TMP_ZIP="/tmp/cmdline-tools.zip"
+            TMP_DIR="/tmp/cmdline-tools-extract"
+            rm -rf "$TMP_ZIP" "$TMP_DIR"
+            curl -fSL "$CMDLINE_URL" -o "$TMP_ZIP"
+            unzip -q "$TMP_ZIP" -d "$TMP_DIR"
+            rm -rf "$SDK_ROOT/cmdline-tools/latest"
+            mkdir -p "$SDK_ROOT/cmdline-tools/latest"
+            mv "$TMP_DIR/cmdline-tools/"* "$SDK_ROOT/cmdline-tools/latest/"
+            rm -rf "$TMP_ZIP" "$TMP_DIR"
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          fi
+
+          chmod +x "$SDKMANAGER"
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+
+          echo "Accepting Android SDK licenses..."
+          set +o pipefail
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null 2>&1 || true
+          set -o pipefail
+
+          echo "Installing platform-tools, platforms;android-37.0, and build-tools;37.0.0..."
+          if ! "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platform-tools" "platforms;android-37.0" "build-tools;37.0.0"; then
+            echo "Retrying SDK install with preview/beta channel enabled..."
+            "$SDKMANAGER" --sdk_root="$SDK_ROOT" --channel=1 "platform-tools" "platforms;android-37.0" "build-tools;37.0.0" || {
+              echo "Available android-37 / build-tools;37 packages:"
+              "$SDKMANAGER" --sdk_root="$SDK_ROOT" --list --channel=1 | grep -E "platforms;android-37|build-tools;37" || true
+              exit 1
+            }
+          fi
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
